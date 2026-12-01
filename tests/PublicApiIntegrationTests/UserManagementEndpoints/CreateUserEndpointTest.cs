@@ -179,6 +179,18 @@ public class CreateUserEndpointTest
         Assert.IsNull(await userManager.FindByNameAsync(userName));
     }
 
+    [TestMethod]
+    public async Task ReturnsBadRequestGivenRequestWithoutUserAndAdminUserToken()
+    {
+        var client = HttpClientHelper.GetAdminClient();
+        // A body without a "user" object binds to a request whose User is null.
+        using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+
+        var response = await client.PostAsync("api/users", content);
+
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
     private static string UniqueUserName() => $"{Guid.NewGuid()}@example.com";
 
     private static async Task<string> CreateUserAsync(HttpClient client, CreateUserRequest request)

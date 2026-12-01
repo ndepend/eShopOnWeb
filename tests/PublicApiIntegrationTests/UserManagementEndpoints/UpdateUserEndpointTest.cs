@@ -20,6 +20,8 @@ namespace PublicApiIntegrationTests.UserManagementEndpoints;
 [TestClass]
 public class UpdateUserEndpointTest
 {
+    private static readonly DateTimeOffset s_lockoutEnd = new(2099, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
     [TestMethod]
     public async Task ReturnsUnauthorizedGivenNoToken()
     {
@@ -303,6 +305,76 @@ public class UpdateUserEndpointTest
         Assert.AreEqual(HttpStatusCode.NotFound, updateResponse.StatusCode);
     }
 
+    // The three tests below start from users that already have a LockoutEnd: the tests above start from users without one.
+    [TestMethod]
+    public async Task KeepsSecurityStampGivenUnchangedExistingLockoutEnd()
+    {
+        var client = HttpClientHelper.GetAdminClient();
+        var userId = await CreateLockedOutUserAsync(client);
+        try
+        {
+            var user = await GetUserByIdAsync(client, userId);
+            var stampBefore = await GetSecurityStampAsync(userId);
+
+            var response = await client.PutAsync("api/users", JsonContent.Create(new UpdateUserRequest { User = user }));
+
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual(stampBefore, await GetSecurityStampAsync(userId));
+            Assert.AreEqual(s_lockoutEnd, (await GetUserByIdAsync(client, userId)).LockoutEnd);
+        }
+        finally
+        {
+            await DeleteUserAsync(userId);
+        }
+    }
+
+    [TestMethod]
+    public async Task RotatesSecurityStampAndStoresLockoutEndGivenChangedExistingLockoutEnd()
+    {
+        var client = HttpClientHelper.GetAdminClient();
+        var userId = await CreateLockedOutUserAsync(client);
+        try
+        {
+            var user = await GetUserByIdAsync(client, userId);
+            var newLockoutEnd = s_lockoutEnd.AddYears(1);
+            user.LockoutEnd = newLockoutEnd;
+            var stampBefore = await GetSecurityStampAsync(userId);
+
+            var response = await client.PutAsync("api/users", JsonContent.Create(new UpdateUserRequest { User = user }));
+
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreNotEqual(stampBefore, await GetSecurityStampAsync(userId));
+            Assert.AreEqual(newLockoutEnd, (await GetUserByIdAsync(client, userId)).LockoutEnd);
+        }
+        finally
+        {
+            await DeleteUserAsync(userId);
+        }
+    }
+
+    [TestMethod]
+    public async Task ClearsLockoutEndAndRotatesSecurityStampGivenNullLockoutEnd()
+    {
+        var client = HttpClientHelper.GetAdminClient();
+        var userId = await CreateLockedOutUserAsync(client);
+        try
+        {
+            var user = await GetUserByIdAsync(client, userId);
+            user.LockoutEnd = null; // unlocking the user
+            var stampBefore = await GetSecurityStampAsync(userId);
+
+            var response = await client.PutAsync("api/users", JsonContent.Create(new UpdateUserRequest { User = user }));
+
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreNotEqual(stampBefore, await GetSecurityStampAsync(userId));
+            Assert.IsNull((await GetUserByIdAsync(client, userId)).LockoutEnd);
+        }
+        finally
+        {
+            await DeleteUserAsync(userId);
+        }
+    }
+
     private static UpdateUserRequest UpdateRequest(string userId)
     {
         var userName = $"{Guid.NewGuid()}@example.com";
@@ -355,5 +427,30 @@ public class UpdateUserEndpointTest
         var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         var user = await userManager.FindByIdAsync(userId);
         return user!.SecurityStamp;
+    }
+
+    // Creates a dedicated user with a LockoutEnd so updates don't affect the seeded users other tests rely on.
+    private static async Task<string> CreateLockedOutUserAsync(HttpClient client)
+    {
+        var createRequest = new CreateUserRequest
+        {
+            User = new UserDto { UserName = $"{Guid.NewGuid()}@example.com", LockoutEnd = s_lockoutEnd }
+        };
+        var response = await client.PostAsync("api/users", JsonContent.Create(createRequest));
+        response.EnsureSuccessStatusCode();
+        var userId = (await response.Content.ReadAsStringAsync()).FromJson<CreateUserResponse>()!.UserId;
+        Assert.AreEqual(s_lockoutEnd, (await GetUserByIdAsync(client, userId)).LockoutEnd);
+        return userId;
+    }
+
+    private static async Task DeleteUserAsync(string userId)
+    {
+        using var scope = ProgramTest.Services.CreateScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await userManager.FindByIdAsync(userId);
+        if (user is not null)
+        {
+            await userManager.DeleteAsync(user);
+        }
     }
 }

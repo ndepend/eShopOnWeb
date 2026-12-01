@@ -1,5 +1,7 @@
-﻿using System.Linq;
+﻿using System;
+using System.Linq;
 using System.Net;
+using System.Net.Http.Json;
 using System.Threading.Tasks;
 using BlazorShared.Authorization;
 using Microsoft.eShopWeb;
@@ -39,5 +41,22 @@ public class DeleteRoleEndpointTest
         var response = await client.DeleteAsync($"api/roles/{administrator.Id}");
 
         Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task ReturnsNoContentAndDeletesRoleGivenUnassignedRoleAndAdminUserToken()
+    {
+        var client = HttpClientHelper.GetAdminClient();
+        // A dedicated role nobody is in, so the seeded roles other tests rely on stay untouched.
+        var createRequest = new CreateRoleRequest { Name = $"role to delete {Guid.NewGuid()}" };
+        var createResponse = await client.PostAsync("api/roles", JsonContent.Create(createRequest));
+        createResponse.EnsureSuccessStatusCode();
+        var roleId = (await createResponse.Content.ReadAsStringAsync()).FromJson<CreateRoleResponse>()!.Role.Id;
+
+        var response = await client.DeleteAsync($"api/roles/{roleId}");
+
+        Assert.AreEqual(HttpStatusCode.NoContent, response.StatusCode);
+        var getResponse = await client.GetAsync($"api/roles/{roleId}");
+        Assert.AreEqual(HttpStatusCode.NotFound, getResponse.StatusCode);
     }
 }

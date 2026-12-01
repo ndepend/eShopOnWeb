@@ -3,11 +3,15 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using BlazorShared.Authorization;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.eShopWeb;
+using Microsoft.eShopWeb.Infrastructure.Identity;
 using Microsoft.eShopWeb.PublicApi.UserManagementEndpoints;
 using Microsoft.eShopWeb.PublicApi.UserManagementEndpoints.Models;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PublicApiIntegrationTests.Helpers;
 
@@ -148,6 +152,53 @@ public class SaveRolesForUserEndpointTest
         Assert.AreEqual(0, (await GetRolesAsync(client, userId)).Count);
     }
 
+    // The endpoint checks role existence and membership itself, so Identity only rejects the role
+    // change when it rejects the user it saves along with it. These two tests store a user name that
+    // Identity's user name rules reject (spaces are not allowed), as a user created under looser
+    // rules would have, so AddToRolesAsync / RemoveFromRolesAsync fail after the endpoint's checks.
+    [TestMethod]
+    public async Task ReturnsBadRequestAndLeavesRolesUnchangedGivenAddRejectedByIdentity()
+    {
+        var client = HttpClientHelper.GetAdminClient();
+        var userId = await CreateUserAsync(client);
+        try
+        {
+            await StoreUserNameIdentityRejectsAsync(userId);
+            var request = new SaveRolesForUserRequest { RolesToAdd = [Constants.Roles.PRODUCT_MANAGERS] };
+
+            var response = await client.PutAsync(RolesRoute(userId), JsonContent.Create(request));
+
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.AreEqual(0, (await GetRolesAsync(client, userId)).Count);
+        }
+        finally
+        {
+            await DeleteUserAsync(userId);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReturnsBadRequestAndKeepsRoleGivenRemoveRejectedByIdentity()
+    {
+        var client = HttpClientHelper.GetAdminClient();
+        var userId = await CreateUserAsync(client);
+        try
+        {
+            (await client.PutAsync(RolesRoute(userId), JsonContent.Create(AddProductManagerRequest()))).EnsureSuccessStatusCode();
+            await StoreUserNameIdentityRejectsAsync(userId);
+            var removeRequest = new SaveRolesForUserRequest { RolesToRemove = [Constants.Roles.PRODUCT_MANAGERS] };
+
+            var response = await client.PutAsync(RolesRoute(userId), JsonContent.Create(removeRequest));
+
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            CollectionAssert.AreEquivalent(new[] { Constants.Roles.PRODUCT_MANAGERS }, await GetRolesAsync(client, userId));
+        }
+        finally
+        {
+            await DeleteUserAsync(userId);
+        }
+    }
+
     private static string RolesRoute(string userId) => $"api/users/{userId}/roles";
 
     private static SaveRolesForUserRequest AddProductManagerRequest() =>
@@ -174,5 +225,30 @@ public class SaveRolesForUserEndpointTest
         var response = await client.PostAsync("api/users", JsonContent.Create(createRequest));
         response.EnsureSuccessStatusCode();
         return (await response.Content.ReadAsStringAsync()).FromJson<CreateUserResponse>()!.UserId;
+    }
+
+    // Writes through the store, which saves without running Identity's user validation.
+    private static async Task StoreUserNameIdentityRejectsAsync(string userId)
+    {
+        using var scope = ProgramTest.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<IUserStore<ApplicationUser>>();
+        var user = await store.FindByIdAsync(userId, CancellationToken.None);
+        Assert.IsNotNull(user);
+        var userName = $"invalid name {Guid.NewGuid()}";
+        user.UserName = userName;
+        user.NormalizedUserName = userName.ToUpperInvariant();
+        var result = await store.UpdateAsync(user, CancellationToken.None);
+        Assert.IsTrue(result.Succeeded);
+    }
+
+    private static async Task DeleteUserAsync(string userId)
+    {
+        using var scope = ProgramTest.Services.CreateScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await userManager.FindByIdAsync(userId);
+        if (user is not null)
+        {
+            await userManager.DeleteAsync(user);
+        }
     }
 }
